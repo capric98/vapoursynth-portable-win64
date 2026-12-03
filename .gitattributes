@@ -1,0 +1,3 @@
+# Read by bash on the Windows runner, whose git has core.autocrlf=true: with CRLF,
+# $(cat config/Scripts.txt) hands vsrepo names ending in "\r".
+config/*.txt text eol=lf
