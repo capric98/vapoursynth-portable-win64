@@ -12,6 +12,7 @@ from urllib.parse import urljoin
 import requests
 
 VS_REPO = "vapoursynth/vapoursynth"
+VS_PYPI = "https://pypi.org/pypi/vapoursynth/json"
 PY_INDEX = "https://www.python.org/ftp/python/index-windows.json"
 
 session = requests.Session()
@@ -28,34 +29,42 @@ def get(url: str, **kwargs) -> requests.Response:
     return resp
 
 
-def github_api(path: str):
-    headers = {"Accept": "application/vnd.github+json"}
-    if token := os.environ.get("GITHUB_TOKEN"):
-        headers["Authorization"] = f"Bearer {token}"
-    return get(f"https://api.github.com/{path}", headers=headers).json()
-
-
 def upstream_file(tag: str, path: str) -> str:
     return get(f"https://raw.githubusercontent.com/{VS_REPO}/refs/tags/{tag}/{path}").text
 
 
-def latest_vs_release() -> tuple[str, str]:
-    """Newest stable release that actually ships a portable zip (R77, for example, has no assets)."""
-    for release in github_api(f"repos/{VS_REPO}/releases?per_page=30"):
-        if release["draft"] or release["prerelease"]:
+def latest_vs_release() -> tuple[str, list[str]]:
+    """Newest stable VapourSynth on PyPI with a Windows x64 wheel, and those wheels' file names.
+
+    PyPI gets the wheel even when the GitHub release has no assets (R77).
+    """
+    candidates = []
+    for version, files in get(VS_PYPI).json()["releases"].items():
+        if not re.fullmatch(r"\d+(\.\d+)*", version):  # skip 82rc1, 80a1, ...
             continue
-        tag = release["tag_name"]
-        assets = {a["name"]: a["browser_download_url"] for a in release["assets"]}
-        url = assets.get(f"VapourSynth64-Portable-{tag}.zip")
-        if not url:
-            # fallback: shortest "*portable*.zip", which skips "Install-Portable-VapourSynth-*.zip"
-            candidates = [n for n in assets if "portable" in n.lower() and n.lower().endswith(".zip")]
-            if candidates:
-                url = assets[min(candidates, key=len)]
-        if url:
-            return tag, url
-        log(f"VapourSynth {tag} has no portable zip attached, skipping it")
-    raise RuntimeError("no stable VapourSynth release with a portable zip found")
+        wheels = [f["filename"] for f in files if f["filename"].endswith("-win_amd64.whl") and not f["yanked"]]
+        if wheels:
+            candidates.append((tuple(map(int, version.split("."))), version, wheels))
+    if not candidates:
+        raise RuntimeError("no stable VapourSynth release with a Windows x64 wheel found on PyPI")
+    _, version, wheels = max(candidates)
+    return version, wheels
+
+
+def has_wheel_for(wheels: list[str], major: int, minor: int) -> bool:
+    """Whether one of the wheels installs on CPython major.minor (abi3 from its floor, or an exact cpXY)."""
+    for wheel in wheels:
+        python_tags, abi, _ = wheel.removesuffix(".whl").split("-")[-3:]
+        for tag in python_tags.split("."):
+            m = re.fullmatch(r"cp(\d)(\d+)", tag)
+            if not m:
+                continue
+            tag_version = (int(m.group(1)), int(m.group(2)))
+            if abi == "abi3" and tag_version <= (major, minor):
+                return True
+            if abi == f"cp{major}{minor}" and tag_version == (major, minor):
+                return True
+    return False
 
 
 def upstream_python_version(tag: str) -> tuple[int, int]:
@@ -115,17 +124,19 @@ def write_config(name: str, value: str) -> None:
 
 
 if __name__ == "__main__":
-    vs_tag, vs_portable_url = latest_vs_release()
-    log(f"VapourSynth {vs_tag}: {vs_portable_url}")
+    vs_version, vs_wheels = latest_vs_release()
+    vs_tag = f"R{vs_version}"  # PyPI 82 <-> git tag R82; the build installs vapoursynth==${tag#R}
+    log(f"VapourSynth {vs_tag} on PyPI: {', '.join(vs_wheels)}")
 
     py_major, py_minor = upstream_python_version(vs_tag)
     log(f"Upstream portable installer of {vs_tag} uses Python {py_major}.{py_minor}")
+    if not has_wheel_for(vs_wheels, py_major, py_minor):
+        raise RuntimeError(f"no VapourSynth {vs_version} wheel on PyPI installs on Python {py_major}.{py_minor}")
 
     py_version = latest_python_embed(py_major, py_minor)
     log(f"Python {py_version}: {check_python_embed_zip(py_version)}")
 
     write_config("VapourSynth.txt", vs_tag)
-    write_config("VapourSynthPortable.txt", vs_portable_url)
     write_config("Python.txt", py_version)
 
     print("VapourSynth {}, Python {}: bump version to v0.{}.{}".format(

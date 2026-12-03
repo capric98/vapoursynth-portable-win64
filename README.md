@@ -14,9 +14,11 @@ Unzip it and open a command window in the folder, then:
 
 ```bat
 call bootstrap.bat
-VSPipe.exe script.vpy --y4m - | x264 - --demuxer y4m -o output.mkv
-VSPipe.exe script.vpy --y4m - | x265 - --y4m -o output.mkv
+vspipe script.vpy - -c y4m | x264 - --demuxer y4m -o output.mkv
+vspipe script.vpy - -c y4m | x265 - --y4m -o output.hevc
 ```
+
+`call bootstrap.bat` also puts `python`, `pip` and `vsrepo` of the portable package on `PATH`.
 
 ## 
 An awesome fork of VapourSynth-Editor which supports v4 API can be founded [here](https://github.com/YomikoR/VapourSynth-Editor/releases/latest).

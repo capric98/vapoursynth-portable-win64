@@ -6,6 +6,9 @@ on:
   push:
     paths:
       - 'config/*.txt'
+      - 'bootstrap.*'
+      - 'portable/**'
+      - 'tests/**'
       - '.github/workflows/auto.yml'
   workflow_dispatch:
 
@@ -41,7 +44,7 @@ jobs:
           export flag="no"
           for f in ${ALL_CHANGED_FILES}; do
             echo -n "\"${f}\" changed!   "
-            if [[ "${f}" =~ (config/.*.txt|.github/workflows/auto.yml) ]]; then
+            if [[ "${f}" =~ ^(config/.*\.txt|bootstrap\..*|portable/.*|tests/.*|\.github/workflows/auto\.yml)$ ]]; then
               echo -n "❕"
               export flag="yes"
             fi
@@ -59,8 +62,6 @@ jobs:
 
       - name: Check Updates
         id: check
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python -m pip install --upgrade pip
           pip install requests
@@ -79,7 +80,7 @@ jobs:
             # echo "::set-output name=config-outdated::false"
             echo "config-outdated=false" >> $GITHUB_OUTPUT
           fi
-          # the build job checks out exactly this commit instead of re-running update.py
+          # the later jobs check out exactly this commit instead of re-running update.py
           echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
 
       - name: Judge
@@ -104,6 +105,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      workspace: ${{ steps.zip.outputs.workspace }}
 
     steps:
       - name: Checkout
@@ -120,87 +123,160 @@ jobs:
           unzip tmp/python-${py_version}-embed.zip -d build/Python3
           sed -i "s|^#import site|import site|" build/Python3/*._pth
           grep -q "^import site" build/Python3/*._pth
+          # relative launchers for vspipe, pip and vsrepo; they replace the Scripts\*.exe removed before zipping
+          cp portable/Python3/*.bat build/Python3/
 
-      - name: Install Pip&cython
+      - name: Install Pip
         run: |
           export PATH=$(pwd)/build/Python3:$(pwd)/build/Python3/Scripts:${PATH}
           curl -fSL "https://bootstrap.pypa.io/get-pip.py" -o tmp/get-pip.py
-          python tmp/get-pip.py
-          pip install cython
+          python tmp/get-pip.py --no-warn-script-location
 
       - name: Install VapourSynth
         run: |
-          export vs_version=$(cat config/VapourSynth.txt)
-          export vs_portable_link=$(cat config/VapourSynthPortable.txt)
-
-          curl -fSL "${vs_portable_link}" -o tmp/VapourSynth64-Portable-${vs_version}.zip
-          7z x tmp/VapourSynth64-Portable-${vs_version}.zip -obuild/Python3 -aos
-
           export PATH=$(pwd)/build/Python3:$(pwd)/build/Python3/Scripts:${PATH}
+          export vs_version=$(cat config/VapourSynth.txt)
 
-          # the portable zip ships exactly one wheel, e.g. wheel/vapoursynth-82-cp312-abi3-win_amd64.whl;
-          # its case has varied between releases and bash globs are case-sensitive
-          shopt -s nocaseglob nullglob
-          vs_wheels=(build/Python3/wheel/vapoursynth-*.whl)
-          shopt -u nocaseglob nullglob
-          if [[ ${#vs_wheels[@]} -ne 1 ]]; then
-            echo "expected exactly one VapourSynth wheel, found: ${vs_wheels[*]}"
-            exit 1
-          fi
-          python -m pip install "$(pwd)/${vs_wheels[0]}"
+          # the same cp312-abi3 wheel upstream's portable zip carries, straight from PyPI
+          python -m pip install --no-warn-script-location "vapoursynth==${vs_version#R}" vsrepo
+          python -m vapoursynth check-env
           VSPipe -v
 
       - name: Install Packages
         run: |
           export PATH=$(pwd)/build/Python3:$(pwd)/build/Python3/Scripts:${PATH}
 
-          # git clone https://github.com/vapoursynth/vsrepo
-          # sed -i "/del vapoursynth_path/a\    pluginparent  = os.path.join(base_path, 'vapoursynth64' if is_64bits else 'vapoursynth32')" vsrepo/vsrepo.py
-
-          pip install vsrepo
-
-          repo_list="$(cat config/Scripts.txt) $(cat config/Plugins.txt)"
-          repo_list=$(sed -e "s/^[ \n\t\r]+/ /"<<<"${repo_list}")
-
-          vsrepo update
-          vsrepo install ${repo_list}
+          # vsrepo 2.0.0 has no __main__ module
+          python -m vsrepo.vsrepo update
+          python -m vsrepo.vsrepo install $(cat config/Scripts.txt config/Plugins.txt)
 
       - name: Zip
+        id: zip
         run: |
           export PATH=$(pwd)/build/Python3:$(pwd)/build/Python3/Scripts:${PATH}
-          export py_version=$(cat config/Python.txt)
           export vs_version=$(cat config/VapourSynth.txt)
 
+          # pip's Scripts\*.exe launchers hard-code this machine's python.exe; the .bat launchers replace them
+          rm -f build/Python3/Scripts/*.exe
+          find build -name __pycache__ -type d -prune -exec rm -rf {} +
           rm -rf tmp
-          rm -rf build/Python3/doc
-          rm -rf $(find . -name __pycache__ -print0 | xargs -0 echo)
 
           cd build
           python ../zip-r.py ../VapourSynth64-Portable-${vs_version}.zip *
           cd ..
 
-          date_utc=$(echo -e "from datetime import datetime\nprint(datetime.now().strftime(\"%Y-%m-%dT%H:%M:%SZ\"))" | python)
-          # release_name="v0.${py_version//.}.${vs_version//[RC]}"
-          # release_tagname="v0.${py_version//.}.${vs_version//[RC]}+${GITHUB_SHA::7}"
-          release_name="${vs_version} [${py_version}]"
-          release_tagname="${vs_version}+$(git rev-parse --short=7 HEAD)"
+          # the test job looks for this path inside the package
+          echo "workspace=$(cygpath -w "$(pwd)")" >> $GITHUB_OUTPUT
 
-          # echo "RELEASE_NAME=${release_name//-/.}" >> $GITHUB_ENV
-          # echo "RELEASE_TAGNAME=${release_tagname//-/.}" >> $GITHUB_ENV
-          echo "RELEASE_NAME=${release_name}" >> $GITHUB_ENV
-          echo "RELEASE_TAGNAME=${release_tagname}" >> $GITHUB_ENV
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: portable
+          path: VapourSynth64-Portable-*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+
+  test:
+    needs: [update, build]
+
+    # a fresh machine: none of the build job's files, caches or %APPDATA% settings exist here
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout tests and config
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.update.outputs.sha }}
+          path: repo
+
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: portable
+          path: dl
+
+      - name: Extract to a new location
+        run: |
+          # a different directory than the build used, with a space in it
+          dest="${RUNNER_TEMP}/portable test"
+          7z x dl/VapourSynth64-Portable-*.zip -o"${dest}" -y > /dev/null
+          ls -la "${dest}" "${dest}/Python3"
+          echo "PORTABLE_DIR=$(cygpath -w "${dest}")" >> $GITHUB_ENV
+
+      - name: Look for build machine paths in the package
+        env:
+          BUILD_WORKSPACE: ${{ needs.build.outputs.workspace }}
+        run: |
+          hits=$(grep -rlaiF -e "${BUILD_WORKSPACE}" -e "$(cygpath -m "${BUILD_WORKSPACE}")" -e "$(cygpath -u "${BUILD_WORKSPACE}")" "${PORTABLE_DIR}" || true)
+          if [[ -n "${hits}" ]]; then
+            echo "::error::these files refer to the build directory ${BUILD_WORKSPACE}:"
+            echo "${hits}"
+            exit 1
+          fi
+          echo "no file refers to ${BUILD_WORKSPACE}"
+
+      - name: Test with bootstrap.bat and a bare PATH
+        shell: cmd
+        env:
+          BUILD_WORKSPACE: ${{ needs.build.outputs.workspace }}
+        run: |
+          rem only Windows itself on PATH: no runner Python, Git or 7-Zip to fall back on
+          set "PATH=%SystemRoot%\system32;%SystemRoot%;%SystemRoot%\System32\Wbem"
+          set PYTHONHOME=
+          set PYTHONPATH=
+          set VSSCRIPT_PATH=
+          if exist "%BUILD_WORKSPACE%\build" (echo the build directory exists on the test machine & exit /b 1)
+          cd /d "%PORTABLE_DIR%" || exit /b 1
+          call bootstrap.bat || exit /b 1
+          python "%GITHUB_WORKSPACE%\repo\tests\test_portable.py" "%PORTABLE_DIR%" "%GITHUB_WORKSPACE%\repo\config"
+
+      - name: Test with bootstrap.ps1 and a bare PATH
+        shell: powershell
+        run: |
+          $Env:PATH = "$Env:SystemRoot\system32;$Env:SystemRoot;$Env:SystemRoot\System32\Wbem;$Env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          Set-Location $Env:PORTABLE_DIR
+          . .\bootstrap.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          foreach ($name in "python", "vspipe", "pip", "vsrepo") {
+            $found = (Get-Command $name).Source
+            if ($found -notlike "$Env:PORTABLE_DIR\*") { throw "$name resolves to $found" }
+            Write-Host "$name -> $found"
+          }
+
+
+  release:
+    needs: [update, build, test]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.update.outputs.sha }}
+
+      - name: Download package
+        uses: actions/download-artifact@v8
+        with:
+          name: portable
+
+      - name: Prepare
+        run: |
+          py_version=$(cat config/Python.txt)
+          vs_version=$(cat config/VapourSynth.txt)
+          echo "RELEASE_NAME=${vs_version} [${py_version}]" >> $GITHUB_ENV
+          echo "RELEASE_TAGNAME=${vs_version}+$(git rev-parse --short=7 HEAD)" >> $GITHUB_ENV
           echo "RELEASE_FILENAME=VapourSynth64-Portable-${vs_version}.zip" >> $GITHUB_ENV
-
-          echo "RELEASE_BODY<<EOF" >> $GITHUB_ENV
-          # echo "### Info" >> $GITHUB_ENV
-          # echo "|Library|Version|" >> $GITHUB_ENV
-          # echo "|:---:|:---:|" >> $GITHUB_ENV
-          # echo "|Python|${py_version}|" >> $GITHUB_ENV
-          # echo "VapourSynth|${vs_version}|" >> $GITHUB_ENV
-          # echo "" >> $GITHUB_ENV
-          echo "\`${date_utc}\`" >> $GITHUB_ENV
-          echo "EOF" >> $GITHUB_ENV
-          echo -e "print('RELEASE_TYPE={}'.format('prerelease' if 'RC' in '${vs_version}'.upper() or 'TEST' in '${vs_version}'.upper() else 'release'))" | python >> $GITHUB_ENV
+          echo "RELEASE_BODY=\`$(date -u +%Y-%m-%dT%H:%M:%SZ)\`" >> $GITHUB_ENV
+          if [[ "${vs_version^^}" == *RC* || "${vs_version^^}" == *TEST* ]]; then
+            echo "RELEASE_TYPE=prerelease" >> $GITHUB_ENV
+          else
+            echo "RELEASE_TYPE=release" >> $GITHUB_ENV
+          fi
 
       - name: Release
         uses: softprops/action-gh-release@v3
@@ -212,10 +288,3 @@ jobs:
           prerelease: ${{ env.RELEASE_TYPE == 'prerelease' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: repo
-          path: .
-        if: success() || failure()
