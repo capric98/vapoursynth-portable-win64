@@ -138,9 +138,12 @@ jobs:
 
           export PATH=$(pwd)/build/Python3:$(pwd)/build/Python3/Scripts:${PATH}
 
-          # the portable zip ships exactly one wheel, e.g. wheel/VapourSynth-82-cp312-abi3-win_amd64.whl
-          vs_wheels=(build/Python3/wheel/VapourSynth-*.whl)
-          if [[ ${#vs_wheels[@]} -ne 1 || ! -f "${vs_wheels[0]}" ]]; then
+          # the portable zip ships exactly one wheel, e.g. wheel/vapoursynth-82-cp312-abi3-win_amd64.whl;
+          # its case has varied between releases and bash globs are case-sensitive
+          shopt -s nocaseglob nullglob
+          vs_wheels=(build/Python3/wheel/vapoursynth-*.whl)
+          shopt -u nocaseglob nullglob
+          if [[ ${#vs_wheels[@]} -ne 1 ]]; then
             echo "expected exactly one VapourSynth wheel, found: ${vs_wheels[*]}"
             exit 1
           fi
