@@ -8,6 +8,7 @@ on:
       - 'config/*.txt'
       - '.gitattributes'
       - 'bootstrap.*'
+      - 'prune-api3.py'
       - 'portable/**'
       - 'tests/**'
       - '.github/workflows/auto.yml'
@@ -45,7 +46,7 @@ jobs:
           export flag="no"
           for f in ${ALL_CHANGED_FILES}; do
             echo -n "\"${f}\" changed!   "
-            if [[ "${f}" =~ ^(config/.*\.txt|\.gitattributes|bootstrap\..*|portable/.*|tests/.*|\.github/workflows/auto\.yml)$ ]]; then
+            if [[ "${f}" =~ ^(config/.*\.txt|\.gitattributes|bootstrap\..*|prune-api3\.py|portable/.*|tests/.*|\.github/workflows/auto\.yml)$ ]]; then
               echo -n "❕"
               export flag="yes"
             fi
@@ -146,10 +147,17 @@ jobs:
       - name: Install Packages
         run: |
           export PATH=$(pwd)/build/Python3:$(pwd)/build/Python3/Scripts:${PATH}
+          export vs_version=$(cat config/VapourSynth.txt)
+
+          # API 4 builds that only PyPI has; vapoursynth stays pinned so no plugin can swap it
+          python -m pip install --no-warn-script-location "vapoursynth==${vs_version#R}" -r config/PyPI.txt
 
           # vsrepo 2.0.0 has no __main__ module
           python -m vsrepo.vsrepo update
           python -m vsrepo.vsrepo install $(cat config/Scripts.txt config/Plugins.txt)
+
+          # vsrepo still pulls in API 3 builds as script dependencies; VapourSynth R80+ refuses them
+          python prune-api3.py
 
       - name: Zip
         id: zip

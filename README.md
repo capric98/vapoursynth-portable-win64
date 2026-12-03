@@ -4,7 +4,9 @@ Run a portable version of [vapoursynth](https://github.com/vapoursynth/vapoursyn
 
 ## Packages
 
-You can check the list of pre-installed packages from [Plugins.txt](https://github.com/capric98/vapoursynth-portable-win64/blob/master/config/Plugins.txt) and [Scripts.txt](https://github.com/capric98/vapoursynth-portable-win64/blob/master/config/Scripts.txt).
+You can check the list of pre-installed packages from [Plugins.txt](https://github.com/capric98/vapoursynth-portable-win64/blob/master/config/Plugins.txt) and [Scripts.txt](https://github.com/capric98/vapoursynth-portable-win64/blob/master/config/Scripts.txt) (installed with vsrepo), and [PyPI.txt](https://github.com/capric98/vapoursynth-portable-win64/blob/master/config/PyPI.txt) (installed with pip).
+
+VapourSynth R80 and later no longer load API 3 plugins, so plugins without an API 4 build are not included.
 
 ## Usage
 

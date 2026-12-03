@@ -1,0 +1,9 @@
+vapoursynth-akarin
+vapoursynth-bm3d
+vapoursynth-cas
+vapoursynth-dctfilter
+vapoursynth-dghdrtosdr
+vapoursynth-knlmeanscl
+vapoursynth-mvtools
+vapoursynth-sangnom
+vsjetpack

@@ -11,17 +11,21 @@ broken. The checks:
   * python / vspipe / pip / vsrepo resolve inside the package, through the .bat launchers;
   * nothing is imported or loaded from outside the package (sys.path, modules, plugin DLLs);
   * VapourSynth needs no `vapoursynth config` and is the release in config/VapourSynth.txt;
-  * every package in config/Plugins.txt and config/Scripts.txt, plus the dependencies vsrepo pulls
-    in, loads: VSPlugin namespaces in the core, PyScript/PyWheel modules on import;
+  * creating a core autoloads every plugin in the package without a complaint (no API 3 builds,
+    missing DLLs or duplicate namespaces);
+  * every package in config/Plugins.txt and config/Scripts.txt (vsrepo) and config/PyPI.txt (pip)
+    loads: plugin namespaces in the core, Python modules on import;
   * vspipe renders a clip through vspipe.bat, with the same plugins and modules available there.
 """
 import importlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from importlib import metadata
 from pathlib import Path
 
 failures: list[str] = []
@@ -47,33 +51,45 @@ def run(command: str) -> subprocess.CompletedProcess:
     return subprocess.run(command, shell=True, capture_output=True, text=True, errors="replace")
 
 
-def resolve_packages(db: list[dict], names: list[str]) -> dict[str, dict]:
-    """The packages vsrepo installs for `names`, dependencies included, by vsrepo's own lookup order."""
+def lookup(db: list[dict], name: str) -> dict | None:
+    """A vsrepo package the way vsrepo finds it: identifier, namespace, modulename, then name."""
+    for key in ("identifier", "namespace", "modulename"):
+        for p in db:
+            if p.get(key) == name:
+                return p
+    return next((p for p in db if p["name"].casefold() == name.casefold()), None)
 
-    def lookup(name: str):
-        for key in ("identifier", "namespace", "modulename"):
-            for p in db:
-                if p.get(key) == name:
-                    return p
-        return next((p for p in db if p["name"].casefold() == name.casefold()), None)
 
-    resolved: dict[str, dict] = {}
+def script_modules(package: dict) -> list[str]:
+    """Top-level modules of a vsrepo PyScript, from its file names.
 
-    def walk(name: str, via: str) -> None:
-        p = lookup(name)
-        if p is None:
-            check(False, f"vsrepo has no package named {name!r} ({via})")
-            return
-        if p["identifier"] in resolved:
-            return
-        resolved[p["identifier"]] = p
-        for dep in p.get("dependencies", []):
-            if isinstance(dep, str):
-                walk(dep, f"dependency of {p['name']}")
+    Not the modulename field: insaneAA's says `insaneaa` for insaneAA.py, and imports are
+    case-sensitive even on Windows.
+    """
+    release = next(r for r in package["releases"] if "script" in r)
+    return sorted({Path(f).parts[0].removesuffix(".py") for f in release["script"]["files"]})
 
-    for name in names:
-        walk(name, "listed in config")
-    return resolved
+
+def requirement_names(path: Path) -> list[str]:
+    """Project names in a pip requirements file (no options or URLs in ours)."""
+    names = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", line.split("#")[0].strip())
+        if m:
+            names.append(m.group(0))
+    return names
+
+
+def dist_modules(dist: metadata.Distribution) -> list[str]:
+    """Top-level modules and packages an installed distribution put in site-packages."""
+    modules = set()
+    for f in dist.files or []:
+        if len(f.parts) == 1 and f.suffix == ".py":
+            modules.add(f.stem)
+        elif len(f.parts) == 2 and f.parts[1] == "__init__.py":
+            modules.add(f.parts[0])
+    modules.discard("vapoursynth")  # plugin wheels only add DLLs under vapoursynth/plugins
+    return sorted(modules)
 
 
 VPY = """\
@@ -130,37 +146,71 @@ def main() -> int:
     foreign = [f"{ns}: {p.plugin_path}" for ns, p in plugins.items() if p.plugin_path and not inside(p.plugin_path, root)]
     check(not foreign, f"all {len(plugins)} loaded plugins come from the package: {foreign or 'yes'}")
 
-    # --- the packages from config, via vsrepo's database ---------------------------------------
+    # a fresh process, so the messages VapourSynth prints while autoloading can be read back
+    probe = subprocess.run([sys.executable, "-c", "from vapoursynth import core; core.plugins()"],
+                           capture_output=True, encoding="utf-8", errors="replace")
+    complaints = probe.stderr.strip()
+    check(probe.returncode == 0 and not complaints, "creating a core autoloads every plugin file without a complaint")
+    if complaints:
+        print("      " + complaints.replace("\n", "\n      "))
+
+    namespaces, modules = [], []
+
+    def try_import(module: str, what: str) -> None:
+        try:
+            loaded = importlib.import_module(module)
+        except Exception as e:  # noqa: BLE001 - any import error means the package is unusable
+            check(False, f"{what} imports as `{module}`: {type(e).__name__}: {e}")
+            return
+        location = getattr(loaded, "__file__", None) or next(iter(getattr(loaded, "__path__", [])), "")
+        if check(inside(location, root), f"{what} imports as `{module}` ({location})"):
+            modules.append(module)
+
+    # --- vsrepo packages listed in config (their dependencies may be API 3 builds removed at build time)
     update = run("vsrepo update")
     check(update.returncode == 0, f"`vsrepo update` works from the package (exit {update.returncode})")
     db_path = Path(os.environ["APPDATA"]) / "vsrepo" / "vspackages3.json"
     db = json.loads(db_path.read_text(encoding="utf-8"))["packages"]
 
-    names = []
+    print()
     for listing in ("Scripts.txt", "Plugins.txt"):
-        names += (config / listing).read_text(encoding="utf-8").split()
-    packages = resolve_packages(db, names)
-    print(f"\n{len(names)} packages listed, {len(packages)} with dependencies")
-
-    namespaces, modules = [], []
-    for p in sorted(packages.values(), key=lambda p: p["name"].casefold()):
-        if p["type"] == "VSPlugin":
-            ns = p["namespace"]
-            plugin = plugins.get(ns)
-            check(plugin is not None, f"plugin {p['name']} loads as core.{ns}" + (f" ({plugin.plugin_path})" if plugin else ""))
-            if plugin:
-                namespaces.append(ns)
-        elif p["type"] in ("PyScript", "PyWheel"):
-            module = p["modulename"]
-            try:
-                loaded = importlib.import_module(module)
-            except Exception as e:  # noqa: BLE001 - any import error means the script is unusable
-                check(False, f"{p['type']} {p['name']} imports as `{module}`: {type(e).__name__}: {e}")
+        for name in (config / listing).read_text(encoding="utf-8").split():
+            p = lookup(db, name)
+            if p is None:
+                check(False, f"vsrepo has no package named {name!r} ({listing})")
+                continue
+            what = f"vsrepo {p['type']} {p['name']}"
+            if p.get("category") == "Plugin Dependency":
+                print(f"skip  {what}: a library other plugins use, not a plugin")
+            elif p["type"] == "VSPlugin":
+                plugin = plugins.get(p["namespace"])
+                if check(plugin is not None, f"{what} loads as core.{p['namespace']}" + (f" ({plugin.plugin_path})" if plugin else "")):
+                    namespaces.append(p["namespace"])
+            elif p["type"] == "PyScript":
+                for module in script_modules(p):
+                    try_import(module, what)
+            elif p["type"] == "PyWheel":
+                try_import(p["modulename"], what)
             else:
-                check(inside(loaded.__file__, root), f"{p['type']} {p['name']} imports as `{module}` ({loaded.__file__})")
-                modules.append(module)
-        else:
-            print(f"skip  {p['name']} (type {p['type']})")
+                print(f"skip  {what} (type {p['type']})")
+
+    # --- pip packages listed in config -----------------------------------------------------------
+    plugin_dir = Path(vs.get_plugin_dir()).resolve()
+    for name in requirement_names(config / "PyPI.txt"):
+        try:
+            dist = metadata.distribution(name)
+        except metadata.PackageNotFoundError:
+            check(False, f"pip {name} is installed")
+            continue
+        what = f"pip {name} {dist.version}"
+        files = {Path(dist.locate_file(f)).resolve() for f in dist.files or []}
+        if any(f.suffix.lower() in (".dll", ".so", ".dylib") and inside(f, plugin_dir) for f in files):
+            # a wheel may carry helper DLLs too (akarin's libzstd.dll); at least one must be a plugin
+            loaded = sorted(ns for ns, p in plugins.items() if p.plugin_path and Path(p.plugin_path).resolve() in files)
+            if check(bool(loaded), f"{what} loads as {', '.join('core.' + ns for ns in loaded) or 'no plugin'}"):
+                namespaces += loaded
+        for module in dist_modules(dist):
+            try_import(module, what)
 
     # --- vspipe through the launcher -----------------------------------------------------------
     version = run("vspipe --version")
