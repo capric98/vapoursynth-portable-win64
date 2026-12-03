@@ -9,6 +9,9 @@ on:
       - '.github/workflows/auto.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
 
 
@@ -16,18 +19,19 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       outdated: ${{ steps.judge.outputs.outdated }}
+      sha: ${{ steps.check.outputs.sha }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.14'
 
       - name: Get changed files
         id: changed-files
-        uses: tj-actions/changed-files@v44
+        uses: tj-actions/changed-files@v47
 
       - name: Check Configs
         id: ls
@@ -55,6 +59,8 @@ jobs:
 
       - name: Check Updates
         id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           python -m pip install --upgrade pip
           pip install requests
@@ -65,13 +71,16 @@ jobs:
             echo "config-outdated: true"
             # echo "::set-output name=config-outdated::true"
             echo "config-outdated=true" >> $GITHUB_OUTPUT
-            git commit -am "${MESSAGE} by actions"
+            git add -A config
+            git commit -m "${MESSAGE} by actions"
             git push
           else
             echo "config-outdated: false"
             # echo "::set-output name=config-outdated::false"
             echo "config-outdated=false" >> $GITHUB_OUTPUT
           fi
+          # the build job checks out exactly this commit instead of re-running update.py
+          echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
 
       - name: Judge
         id: judge
@@ -98,12 +107,9 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Update Config
-        run: |
-          python -m pip install requests
-          python update.py
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.update.outputs.sha }}
 
       - name: Install Python
         run: |
@@ -112,7 +118,8 @@ jobs:
           export py_version=$(cat config/Python.txt)
           curl -fSL "https://www.python.org/ftp/python/${py_version}/python-${py_version}-embed-amd64.zip" -o tmp/python-${py_version}-embed.zip
           unzip tmp/python-${py_version}-embed.zip -d build/Python3
-          sed -i "s|#import site|import site|g" $(ls build/Python3/*._pth)
+          sed -i "s|^#import site|import site|" build/Python3/*._pth
+          grep -q "^import site" build/Python3/*._pth
 
       - name: Install Pip&cython
         run: |
@@ -124,7 +131,6 @@ jobs:
       - name: Install VapourSynth
         run: |
           export vs_version=$(cat config/VapourSynth.txt)
-          export vs_wheel_file=$(cat config/VapourSynthWheel.txt)
           export vs_portable_link=$(cat config/VapourSynthPortable.txt)
 
           curl -fSL "${vs_portable_link}" -o tmp/VapourSynth64-Portable-${vs_version}.zip
@@ -132,7 +138,13 @@ jobs:
 
           export PATH=$(pwd)/build/Python3:$(pwd)/build/Python3/Scripts:${PATH}
 
-          python -m pip install "$(pwd)/build/Python3/wheel/${vs_wheel_file}"
+          # the portable zip ships exactly one wheel, e.g. wheel/VapourSynth-82-cp312-abi3-win_amd64.whl
+          vs_wheels=(build/Python3/wheel/VapourSynth-*.whl)
+          if [[ ${#vs_wheels[@]} -ne 1 || ! -f "${vs_wheels[0]}" ]]; then
+            echo "expected exactly one VapourSynth wheel, found: ${vs_wheels[*]}"
+            exit 1
+          fi
+          python -m pip install "$(pwd)/${vs_wheels[0]}"
           VSPipe -v
 
       - name: Install Packages
@@ -168,7 +180,7 @@ jobs:
           # release_name="v0.${py_version//.}.${vs_version//[RC]}"
           # release_tagname="v0.${py_version//.}.${vs_version//[RC]}+${GITHUB_SHA::7}"
           release_name="${vs_version} [${py_version}]"
-          release_tagname="${vs_version}+${GITHUB_SHA::7}"
+          release_tagname="${vs_version}+$(git rev-parse --short=7 HEAD)"
 
           # echo "RELEASE_NAME=${release_name//-/.}" >> $GITHUB_ENV
           # echo "RELEASE_TAGNAME=${release_tagname//-/.}" >> $GITHUB_ENV
@@ -188,7 +200,7 @@ jobs:
           echo -e "print('RELEASE_TYPE={}'.format('prerelease' if 'RC' in '${vs_version}'.upper() or 'TEST' in '${vs_version}'.upper() else 'release'))" | python >> $GITHUB_ENV
 
       - name: Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: ${{ env.RELEASE_NAME }}
           tag_name: ${{ env.RELEASE_TAGNAME }}
@@ -199,7 +211,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: repo
           path: .
