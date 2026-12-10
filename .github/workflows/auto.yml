@@ -34,12 +34,16 @@ jobs:
         with:
           python-version: '3.14'
 
+      # only a push has changes of its own; on a schedule changed-files diffs the last commit
+      # against its parent, so the same version would be rebuilt and re-released every day
       - name: Get changed files
         id: changed-files
+        if: github.event_name == 'push'
         uses: tj-actions/changed-files@v47
 
       - name: Check Configs
         id: ls
+        if: github.event_name == 'push'
         env:
           ALL_CHANGED_FILES: ${{ steps.changed-files.outputs.all_changed_files }}
         run: |
@@ -88,7 +92,8 @@ jobs:
       - name: Judge
         id: judge
         run: |
-          if [[ "${{ steps.ls.outputs.config-changed }}" == "true" ]] || [[ "${{ steps.check.outputs.config-outdated }}" == "true" ]]; then
+          # a manual run always builds
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]] || [[ "${{ steps.ls.outputs.config-changed }}" == "true" ]] || [[ "${{ steps.check.outputs.config-outdated }}" == "true" ]]; then
             echo "outdated: true"
             # echo "::set-output name=outdated::true"
             echo "outdated=true" >> $GITHUB_OUTPUT
