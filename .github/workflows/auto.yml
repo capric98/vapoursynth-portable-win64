@@ -122,7 +122,8 @@ jobs:
           cp bootstrap.* build/
           export py_version=$(cat config/Python.txt)
           curl -fSL "https://www.python.org/ftp/python/${py_version}/python-${py_version}-embed-amd64.zip" -o tmp/python-${py_version}-embed.zip
-          unzip tmp/python-${py_version}-embed.zip -d build/Python3
+          # Git Bash on the runner has no unzip; 7-Zip is preinstalled
+          7z x tmp/python-${py_version}-embed.zip -obuild/Python3 -y -bso0 -bsp0
           sed -i "s|^#import site|import site|" build/Python3/*._pth
           grep -q "^import site" build/Python3/*._pth
           # relative launchers for vspipe, pip and vsrepo; they replace the Scripts\*.exe removed before zipping
@@ -162,7 +163,6 @@ jobs:
       - name: Zip
         id: zip
         run: |
-          export PATH=$(pwd)/build/Python3:$(pwd)/build/Python3/Scripts:${PATH}
           export vs_version=$(cat config/VapourSynth.txt)
 
           # pip's Scripts\*.exe launchers hard-code this machine's python.exe; the .bat launchers replace them
@@ -171,7 +171,8 @@ jobs:
           rm -rf tmp
 
           cd build
-          python ../zip-r.py ../VapourSynth64-Portable-${vs_version}.zip *
+          # -mcu=on stores non-ASCII names as UTF-8 instead of the runner's OEM code page
+          7z a -tzip -mcu=on -bso0 -bsp0 ../VapourSynth64-Portable-${vs_version}.zip *
           cd ..
 
           # the test job looks for this path inside the package
